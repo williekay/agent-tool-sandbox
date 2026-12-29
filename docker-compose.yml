@@ -1,0 +1,12 @@
+services:
+  agent-tool-sandbox:
+    build: .
+    ports:
+      - "8091:8091"
+    environment:
+      SANDBOX_HOST: "0.0.0.0"
+      SANDBOX_PORT: "8091"
+    volumes:
+      - app-data:/data
+volumes:
+  app-data:

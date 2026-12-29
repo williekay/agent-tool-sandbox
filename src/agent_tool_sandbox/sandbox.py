@@ -11,7 +11,10 @@ it runs at all:
 - output is capped; oversized output is truncated and marked
 - every attempt, allowed or blocked, lands in the audit log
 """
+import re
 import time
+from collections import deque
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,6 +29,20 @@ class ToolSpec:
     max_str_len: int = 500
     timeout_seconds: float = 1.0
     max_output_chars: int = 2000
+    description: str = ""
+    arg_bounds: dict = field(default_factory=dict)  # name -> (min, max), numeric
+    denied_patterns: tuple = ()     # regexes string args must not match
+    rate_limit: tuple = ()          # (max_calls, window_seconds); () = unlimited
+
+    def describe(self):
+        return {"name": self.name, "description": self.description,
+                "args": {k: v.__name__ for k, v in self.arg_types.items()},
+                "required": list(self.required), "path_args": list(self.path_args),
+                "max_str_len": self.max_str_len,
+                "timeout_seconds": self.timeout_seconds,
+                "max_output_chars": self.max_output_chars,
+                "arg_bounds": {k: list(v) for k, v in self.arg_bounds.items()},
+                "rate_limit": list(self.rate_limit) or None}
 
 @dataclass
 class ToolResult:
@@ -42,20 +59,36 @@ class AuditEntry:
     status: str
     reason: str
     args_preview: str
+    ts: str = ""
+    duration_ms: float = 0.0
 
 class Sandbox:
-    def __init__(self, root):
+    def __init__(self, root, audit_sink=None, clock=time.monotonic):
+        """audit_sink: optional callable(AuditEntry) for durable storage.
+        clock is injectable so rate-limit windows are testable without sleeping."""
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.tools = {}
         self.audit_log = []
+        self._audit_sink = audit_sink
+        self._clock = clock
+        self._call_times = {}  # tool -> deque of monotonic timestamps
 
     def register(self, spec):
         self.tools[spec.name] = spec
         return spec
 
+    def _record(self, tool, status, reason, args, duration_ms=0.0):
+        entry = AuditEntry(tool, status, reason, repr(args)[:120],
+                           ts=datetime.now(timezone.utc).isoformat(),
+                           duration_ms=duration_ms)
+        self.audit_log.append(entry)
+        if self._audit_sink is not None:
+            self._audit_sink(entry)
+        return entry
+
     def _block(self, tool, args, reason):
-        self.audit_log.append(AuditEntry(tool, "blocked", reason, repr(args)[:120]))
+        self._record(tool, "blocked", reason, args)
         return ToolResult(tool, "blocked", "", reason)
 
     def _validate(self, spec, args):
@@ -75,6 +108,14 @@ class Sandbox:
                 return f"argument {name} must be {want.__name__}, got {type(value).__name__}"
             if isinstance(value, str) and len(value) > spec.max_str_len:
                 return f"argument {name} too long ({len(value)} > {spec.max_str_len} chars)"
+            if name in spec.arg_bounds and isinstance(value, (int, float)):
+                lo, hi = spec.arg_bounds[name]
+                if value < lo or value > hi:
+                    return f"argument {name} out of bounds ({lo}..{hi}): {value}"
+            if isinstance(value, str):
+                for pattern in spec.denied_patterns:
+                    if re.search(pattern, value):
+                        return f"argument {name} matches a denied pattern"
         for name in spec.path_args:
             if name in args:
                 resolved = (self.root / args[name]).resolve()
@@ -90,6 +131,17 @@ class Sandbox:
         problem = self._validate(spec, args)
         if problem:
             return self._block(tool, args, problem)
+        if spec.rate_limit:
+            max_calls, window = spec.rate_limit
+            now = self._clock()
+            times = self._call_times.setdefault(tool, deque())
+            while times and now - times[0] >= window:
+                times.popleft()
+            if len(times) >= max_calls:
+                return self._block(tool, args,
+                                   f"rate limit exceeded for {tool!r}: "
+                                   f"{max_calls} calls per {window}s")
+            times.append(now)
         # Path args are handed to the handler as resolved absolute paths.
         call_args = dict(args)
         for name in spec.path_args:
@@ -106,22 +158,43 @@ class Sandbox:
                 pool.shutdown(wait=False)
         except FutureTimeout:
             reason = f"timed out after {spec.timeout_seconds}s"
-            self.audit_log.append(AuditEntry(tool, "timeout", reason, repr(args)[:120]))
+            self._record(tool, "timeout", reason, args, (time.perf_counter() - start) * 1000)
             return ToolResult(tool, "timeout", "", reason,
                               duration_ms=(time.perf_counter() - start) * 1000)
         except Exception as exc:  # tool bug, not a sandbox escape
             reason = f"{type(exc).__name__}: {exc}"
-            self.audit_log.append(AuditEntry(tool, "error", reason, repr(args)[:120]))
+            self._record(tool, "error", reason, args, (time.perf_counter() - start) * 1000)
             return ToolResult(tool, "error", "", reason,
                               duration_ms=(time.perf_counter() - start) * 1000)
         text = str(output)
         truncated = len(text) > spec.max_output_chars
         if truncated:
             text = text[:spec.max_output_chars] + "...[truncated]"
-        self.audit_log.append(AuditEntry(tool, "ok", "truncated" if truncated else "",
-                                         repr(args)[:120]))
+        self._record(tool, "ok", "truncated" if truncated else "", args,
+                     (time.perf_counter() - start) * 1000)
         return ToolResult(tool, "ok", text, "", truncated,
                           (time.perf_counter() - start) * 1000)
+
+    def list_tools(self):
+        return [self.tools[name].describe() for name in sorted(self.tools)]
+
+    def audit_query(self, limit=50, offset=0, status=None, tool=None):
+        rows = [e for e in reversed(self.audit_log)
+                if (status is None or e.status == status)
+                and (tool is None or e.tool == tool)]
+        page = rows[offset:offset + limit]
+        return {"items": [{"tool": e.tool, "status": e.status, "reason": e.reason,
+                           "args_preview": e.args_preview, "ts": e.ts,
+                           "duration_ms": round(e.duration_ms, 3)} for e in page],
+                "total": len(rows), "limit": limit, "offset": offset}
+
+    def metrics(self):
+        durations = [e.duration_ms for e in self.audit_log if e.status == "ok"]
+        return {"tools_registered": len(self.tools),
+                "calls_total": len(self.audit_log),
+                "by_status": self.stats(),
+                "avg_ok_duration_ms": round(sum(durations) / len(durations), 3)
+                if durations else None}
 
     def stats(self):
         counts = {}

@@ -33,6 +33,15 @@ def main():
         print(f"\nAudit log: {len(sb.audit_log)} attempts, stats={stats}")
         print(f"Blocked {blocked} of {len(attempts)} attempts; "
               f"the outside file was never read.")
+        print("\nPolicy depth (bounds, denied pattern, safe calculator):")
+        for tool, args in [("calculate", {"expression": "(2+3)*4"}),
+                           ("calculate", {"expression": "__import__('os').system('id')"}),
+                           ("add", {"a": 2_000_000, "b": 1}),
+                           ("echo", {"text": "api_key=should-not-pass"}),
+                           ("list_files", {"path": "."})]:
+            r = sb.call(tool, args)
+            print(f"  {tool:>10} -> {r.status:<8} {r.output or r.reason}")
+        print(f"Metrics: {sb.metrics()}")
 
 if __name__ == "__main__":
     main()
