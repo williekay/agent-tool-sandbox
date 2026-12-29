@@ -42,6 +42,8 @@ make test          # same, via Makefile
 docker compose up --build   # HTTP API on :8091
 ```
 
+Docker build and run verified Dec 29, 2026: image `williekay/agent-tool-sandbox:local` built from this Dockerfile and the container health endpoint returned 200.
+
 ## Usage
 
 ```bash
